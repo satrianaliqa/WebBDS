@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebBDS Dashboard</title>
+    <link rel="stylesheet" href="/main.css">
+</head>
+<body>
+    <div class="container">
+        <nav class="main-nav">
+            <a href="/server.html" class="active">Dashboard</a>
+            <a href="/backups.html">Backups</a>
+            <a href="/files.html">File Manager</a>
+            <!-- <a href="/files.html">File Manager</a> -->
+            <a href="#" id="logout-btn">Logout</a>
+        </nav>
+        <div class="content">
+        <aside class="sidebar">
+            <div class="card">
+                <h2>Status</h2>
+                <div class="status-grid">
+                    <div class="status-item">
+                        <strong id="server-status">OFFLINE</strong>
+                        <span>Server</span>
+                    </div>
+                    <div class="status-item">
+                        <strong id="player-count">0</strong>
+                        <span>Players</span>
+                    </div>
+                    <div class="status-item">
+                        <strong id="cpu-usage">0.0%</strong>
+                        <span>CPU</span>
+                    </div>
+                    <div class="status-item">
+                        <strong id="ram-usage">0 MB</strong>
+                        <span>RAM</span>
+                    </div>
+                </div>
+                <div class="controls">
+                    <button id="start-btn">Start</button>
+                    <button id="stop-btn">Stop</button>
+                </div>
+            </div>
+            <div class="card" id="player-list">
+                <h2>Players</h2>
+                <ul id="players-ul"></ul>
+            </div>
+        </aside>
+        <main class="main-content">
+            <div class="card" id="console">
+                <h2>Live Console</h2>
+                <div id="console-output"></div>
+                <div class="command-bar">
+                    <input type="text" id="command-input" placeholder="Enter command...">
+                    <button id="send-command-btn">Send</button>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <script>
+    document.addEventListener('DOMContentLoaded', () => {
+        const token = localStorage.getItem('jwt_token');
+        if (!token) {
+            window.location.href = '/login.html';
+            return; // Stop script execution
+        }
+
+        const ws = {
+            conn: null,
+            connect: function() {
+                const url = `ws://${window.location.host}/ws?token=${token}`;
+                this.conn = new WebSocket(url);
+
+                this.conn.onopen = () => {
+                    console.log("WebSocket connected.");
+                    // Request initial status upon connection
+                    fetch("/api/status", { headers: { 'Authorization': `Bearer ${token}` } })
+                        .then(res => {
+                            if (!res.ok) throw new Error(`API returned status: ${res.status}`);
+                            return res.json();
+                        })
+                        .then(data => {
+                            console.log("Initial status data received:", data);
+                            updateUI(data);
+                        })
+                        .catch(err => console.error("Failed to get initial status:", err));
+                };
+
+                this.conn.onclose = () => {
+                    console.log("WebSocket disconnected. Retrying in 3 seconds...");
+                    setTimeout(() => this.connect(), 3000);
+                };
+
+                this.conn.onmessage = (event) => {
+                    const msg = JSON.parse(event.data);
+                    handleWsMessage(msg);
+                };
+            },
+            send: function(type, payload) {
+                if (this.conn && this.conn.readyState === WebSocket.OPEN) {
+                    const msg = JSON.stringify({ type, payload });
+                    this.conn.send(msg);
+                }
+            }
+        };
+
+        ws.connect();
+
+        // --- DOM Elements ---
+        const elements = {
+            status: document.getElementById('server-status'),
+            playerCount: document.getElementById('player-count'),
+            cpu: document.getElementById('cpu-usage'),
+            ram: document.getElementById('ram-usage'),
+            startBtn: document.getElementById('start-btn'),
+            stopBtn: document.getElementById('stop-btn'),
+            playersUl: document.getElementById('players-ul'),
+            consoleOutput: document.getElementById('console-output'),
+            commandInput: document.getElementById('command-input'),
+            sendCommandBtn: document.getElementById('send-command-btn'),
+        };
+
+        // --- UI Update Functions ---
+        function updateUI(data) {
+            // Status
+            elements.status.textContent = data.status;
+            elements.status.className = data.status === "RUNNING" ? "online" : "offline";
+            elements.startBtn.disabled = data.status === "RUNNING";
+            elements.stopBtn.disabled = data.status !== "RUNNING";
+            // Players
+            updatePlayerList(data.players || []);
+        }
+
+        function updatePlayerList(players) {
+            elements.playerCount.textContent = players.length;
+            elements.playersUl.innerHTML = '';
+            if (players.length === 0) {
+                elements.playersUl.innerHTML = '<li>No players online</li>';
+            } else {
+                players.forEach(p => {
+                    const li = document.createElement('li');
+                    li.textContent = p;
+                    elements.playersUl.appendChild(li);
+                });
+            }
+        }
+
+        function appendConsole(line) {
+            const wasScrolledBottom = elements.consoleOutput.scrollHeight - elements.consoleOutput.clientHeight <= elements.consoleOutput.scrollTop + 1;
+            elements.consoleOutput.appendChild(document.createTextNode(line + '\n'));
+            if (wasScrolledBottom) {
+                elements.consoleOutput.scrollTop = elements.consoleOutput.scrollHeight;
+            }
+        }
+
+        // --- WebSocket Message Handler ---
+        function handleWsMessage(msg) {
+            switch (msg.type) {
+                case "status":
+                    elements.status.textContent = msg.payload;
+                    elements.status.className = msg.payload === "RUNNING" ? "online" : "offline";
+                    elements.startBtn.disabled = msg.payload === "RUNNING";
+                    elements.stopBtn.disabled = msg.payload !== "RUNNING";
+                    break;
+                case "console":
+                    appendConsole(msg.payload);
+                    break;
+                case "players":
+                    updatePlayerList(msg.payload);
+                    break;
+                case "stats":
+                    elements.cpu.textContent = `${msg.payload.cpu.toFixed(1)}%`;
+                    elements.ram.textContent = `${msg.payload.memory.toFixed(1)} MB`;
+                    break;
+            }
+        }
+
+        // --- Event Listeners ---
+        document.getElementById('logout-btn').addEventListener('click', () => {
+            localStorage.removeItem('jwt_token');
+            window.location.href = '/login.html';
+        });
+
+        elements.startBtn.addEventListener('click', () => fetch("/api/start", { method: 'POST', headers: { 'Authorization': `Bearer ${token}` } }));
+        elements.stopBtn.addEventListener('click', () => fetch("/api/stop", { method: 'POST', headers: { 'Authorization': `Bearer ${token}` } }));
+        elements.sendCommandBtn.addEventListener('click', () => {
+            ws.send('command', elements.commandInput.value);
+            elements.commandInput.value = '';
+        });
+        elements.commandInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                ws.send('command', elements.commandInput.value);
+                elements.commandInput.value = '';
+            }
+        });
+    });
+    </script>
+</body>
+</html>

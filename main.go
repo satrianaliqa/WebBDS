@@ -1,382 +1,231 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+	"webbds/server"
 )
-
-// --- Structs & Global Vars ---
-
-type Config struct {
-	ListenIP             string
-	ListenPort           string
-	HTTPPath             string
-	BDSExecutable        string
-	ServerPropertiesPath string
-}
-
-var (
-	config       Config
-	bdsProcess   *os.Process
-	bdsStdin     io.WriteCloser
-	serverStatus string
-	mutex        = &sync.Mutex{}
-	consoleHub   *Hub
-)
-
-const (
-	StatusRunning = "RUNNING"
-	StatusStopped = "STOPPED"
-)
-
-// --- Configuration Management ---
-
-func createDefaultConfig(path string) error {
-	content := `
-# WebBDS Configuration File
-
-# --- Web Server Settings ---
-# IP address for the web dashboard to listen on. 0.0.0.0 means it's accessible from other devices on the network.
-listen_ip = 0.0.0.0
-# Port for the web dashboard.
-listen_port = 19130
-# Path to the frontend files (HTML, CSS, JS).
-frontend_path = public
-
-# --- Minecraft Server Settings ---
-# The name of the BDS executable file.
-bds_executable = bedrock_server.exe
-# The path to the server.properties file for Minecraft.
-server_properties_path = server.properties
-`
-	return os.WriteFile(path, []byte(strings.TrimSpace(content)), 0644)
-}
-
-func loadConfig(path string) (Config, error) {
-	cfg := Config{
-		ListenIP:             "0.0.0.0",
-		ListenPort:           "19130",
-		HTTPPath:             "http",
-		BDSExecutable:        "bedrock_server.exe",
-		ServerPropertiesPath: "server.properties",
-	}
-
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		log.Printf("INFO: %s not found. Creating a default one.", path)
-		if createErr := createDefaultConfig(path); createErr != nil {
-			return cfg, fmt.Errorf("could not create default config: %w", createErr)
-		}
-	}
-
-	file, err := os.Open(path)
-	if err != nil {
-		return cfg, fmt.Errorf("could not open config file: %w", err)
-	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		parts := strings.SplitN(line, "=", 2)
-		if len(parts) != 2 {
-			continue
-		}
-		key := strings.TrimSpace(parts[0])
-		value := strings.TrimSpace(parts[1])
-
-		switch key {
-		case "listen_ip":
-			cfg.ListenIP = value
-		case "listen_port":
-			cfg.ListenPort = value
-		case "frontend_path":
-			cfg.HTTPPath = value
-		case "bds_executable":
-			cfg.BDSExecutable = value
-		case "server_properties_path":
-			cfg.ServerPropertiesPath = value
-		}
-	}
-	log.Println("INFO: Configuration loaded successfully.")
-	return cfg, scanner.Err()
-}
-
-// --- Console Hub (for SSE) ---
-
-type Hub struct {
-	clients    map[chan string]bool
-	broadcast  chan string
-	register   chan chan string
-	unregister chan chan string
-	mutex      sync.Mutex
-}
-
-func newHub() *Hub {
-	return &Hub{
-		broadcast:  make(chan string, 100), // Buffered channel
-		register:   make(chan chan string),
-		unregister: make(chan chan string),
-		clients:    make(map[chan string]bool),
-	}
-}
-
-func (h *Hub) run() {
-	for {
-		select {
-		case client := <-h.register:
-			h.mutex.Lock()
-			h.clients[client] = true
-			h.mutex.Unlock()
-			log.Println("INFO: SSE client registered.")
-		case client := <-h.unregister:
-			h.mutex.Lock()
-			if _, ok := h.clients[client]; ok {
-				delete(h.clients, client)
-				close(client)
-			}
-			h.mutex.Unlock()
-			log.Println("INFO: SSE client unregistered.")
-		case message := <-h.broadcast:
-			h.mutex.Lock()
-			for client := range h.clients {
-				select {
-				case client <- message:
-				default:
-					// Don't block if a client is slow
-				}
-			}
-			h.mutex.Unlock()
-		}
-	}
-}
-
-// --- API Handlers ---
-
-func statusHandler(w http.ResponseWriter, r *http.Request) {
-	mutex.Lock()
-	currentStatus := serverStatus
-	mutex.Unlock()
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"status": currentStatus})
-}
-
-func startServerHandler(w http.ResponseWriter, r *http.Request) {
-	mutex.Lock()
-	defer mutex.Unlock()
-
-	if serverStatus == StatusRunning {
-		http.Error(w, `{"error": "Server is already running"}`, http.StatusBadRequest)
-		return
-	}
-
-	cmd := exec.Command("./" + config.BDSExecutable)
-	cmd.Dir, _ = filepath.Abs(filepath.Dir(os.Args[0]))
-
-	var err error
-	bdsStdin, err = cmd.StdinPipe()
-	if err != nil {
-		log.Printf("ERROR: Failed to get stdin pipe: %v", err)
-		http.Error(w, `{"error": "Failed to get stdin pipe"}`, http.StatusInternalServerError)
-		return
-	}
-
-	stdout, _ := cmd.StdoutPipe()
-	stderr, _ := cmd.StderrPipe()
-
-	if err := cmd.Start(); err != nil {
-		log.Printf("ERROR: Failed to start %s: %v", config.BDSExecutable, err)
-		http.Error(w, `{"error": "Failed to start server process"}`, http.StatusInternalServerError)
-		return
-	}
-
-	bdsProcess = cmd.Process
-	serverStatus = StatusRunning
-	log.Printf("INFO: BDS process started successfully with PID: %d", bdsProcess.Pid)
-	consoleHub.broadcast <- "Server process started."
-
-	// Goroutines to stream stdout/stderr to the hub
-	go streamToHub(bufio.NewScanner(stdout))
-	go streamToHub(bufio.NewScanner(stderr))
-
-	go func() {
-		cmd.Wait()
-		mutex.Lock()
-		defer mutex.Unlock()
-		if serverStatus == StatusRunning {
-			log.Println("INFO: BDS process exited unexpectedly.")
-			consoleHub.broadcast <- "Server process stopped."
-			serverStatus = StatusStopped
-			bdsProcess = nil
-			bdsStdin = nil
-		}
-	}()
-
-	w.WriteHeader(http.StatusOK)
-}
-
-func streamToHub(scanner *bufio.Scanner) {
-	for scanner.Scan() {
-		consoleHub.broadcast <- scanner.Text()
-	}
-}
-
-func stopServerHandler(w http.ResponseWriter, r *http.Request) {
-	mutex.Lock()
-	defer mutex.Unlock()
-
-	if serverStatus == StatusStopped || bdsProcess == nil {
-		http.Error(w, `{"error": "Server is not running"}`, http.StatusBadRequest)
-		return
-	}
-
-	log.Println("INFO: Stopping server process...")
-	consoleHub.broadcast <- "Stopping server process..."
-
-	// For BDS, sending "stop" to stdin is a graceful shutdown
-	if bdsStdin != nil {
-		io.WriteString(bdsStdin, "stop\n")
-		bdsStdin.Close()
-		time.Sleep(3 * time.Second) // Give it a moment to shut down
-	}
-
-	// If it's still running, kill it
-	if bdsProcess != nil {
-		if err := bdsProcess.Kill(); err != nil {
-			log.Printf("WARN: Failed to kill process, it might have already stopped: %v", err)
-		}
-	}
-
-	serverStatus = StatusStopped
-	bdsProcess = nil
-	bdsStdin = nil
-	log.Println("INFO: Server process stopped.")
-	consoleHub.broadcast <- "Server process stopped."
-	w.WriteHeader(http.StatusOK)
-}
-
-func commandHandler(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
-		http.Error(w, `{"error": "Could not read request body"}`, http.StatusInternalServerError)
-		return
-	}
-	defer r.Body.Close()
-
-	command := string(body)
-
-	mutex.Lock()
-	defer mutex.Unlock()
-
-	if serverStatus != StatusRunning || bdsStdin == nil {
-		http.Error(w, `{"error": "Server is not running"}`, http.StatusBadRequest)
-		return
-	}
-
-	if _, err := io.WriteString(bdsStdin, command+"\n"); err != nil {
-		log.Printf("ERROR: Failed to write to BDS stdin: %v", err)
-		http.Error(w, `{"error": "Failed to send command"}`, http.StatusInternalServerError)
-		return
-	}
-
-	w.WriteHeader(http.StatusOK)
-}
-
-func propertiesHandler(w http.ResponseWriter, r *http.Request) {
-	switch r.Method {
-	case http.MethodGet:
-		data, err := os.ReadFile(config.ServerPropertiesPath)
-		if err != nil {
-			http.Error(w, `{"error": "Could not read server.properties"}`, http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain")
-		w.Write(data)
-	case http.MethodPost:
-		body, _ := io.ReadAll(r.Body)
-		defer r.Body.Close()
-		if err := os.WriteFile(config.ServerPropertiesPath, body, 0644); err != nil {
-			http.Error(w, `{"error": "Could not write to server.properties"}`, http.StatusInternalServerError)
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-	}
-}
-
-func consoleStreamHandler(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-
-	messageChan := make(chan string)
-	consoleHub.register <- messageChan
-	defer func() { consoleHub.unregister <- messageChan }()
-
-	for {
-		select {
-		case msg, open := <-messageChan:
-			if !open {
-				return // Channel closed
-			}
-			fmt.Fprintf(w, "data: %s\n\n", msg)
-			w.(http.Flusher).Flush()
-		case <-r.Context().Done():
-			return // Client disconnected
-		}
-	}
-}
-
-// --- Main Function ---
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 
-	var err error
-	config, err = loadConfig("web.properties")
+	// Load configuration
+	cfg, err := server.LoadConfig("config.json")
 	if err != nil {
-		log.Fatalf("FATAL: Failed to load configuration: %v", err)
+		log.Fatalf("FATAL: Failed to load config.json: %v", err)
 	}
 
-	serverStatus = StatusStopped
-	consoleHub = newHub()
-	go consoleHub.run()
+	// Initialize services
+	server.SetJwtKey(cfg.JwtSecret)
+	if err := server.InitUserManager(cfg.UsersDbPath); err != nil {
+		log.Fatalf("FATAL: Failed to initialize user manager: %v", err)
+	}
 
+	hub := server.NewHub()
+	go hub.Run()
+
+	manager := server.GetManager()
+	manager.Configure(cfg, hub)
+
+	// Setup HTTP routes
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/status", statusHandler)
-	mux.HandleFunc("/api/start", startServerHandler)
-	mux.HandleFunc("/api/stop", stopServerHandler)
-	mux.HandleFunc("/api/command", commandHandler)
-	mux.HandleFunc("/api/properties", propertiesHandler)
-	mux.HandleFunc("/api/console", consoleStreamHandler)
 
-	mux.Handle("/", http.FileServer(http.Dir(config.HTTPPath)))
+	// --- Public Routes ---
+	mux.HandleFunc("/api/login", loginHandler)
 
-	listenAddr := fmt.Sprintf("%s:%s", config.ListenIP, config.ListenPort)
+	// --- WebSocket Route (special auth) ---
+	mux.HandleFunc("/ws", server.WsAuthMiddleware(hub.ServeWs))
+
+	// --- Protected API Routes ---
+	api := http.NewServeMux()
+	api.HandleFunc("/api/start", apiWrapper(manager.Start))
+	api.HandleFunc("/api/stop", apiWrapper(func() error { manager.Stop(); return nil })) // Stop doesn't return an error
+	api.HandleFunc("/api/status", statusApiHandler(manager))
+	api.HandleFunc("/api/properties", propertiesApiHandler(cfg))
+	api.HandleFunc("/api/backups", backupsListApiHandler(cfg))
+	api.HandleFunc("/api/backups/create", backupCreateApiHandler(cfg))
+	api.HandleFunc("/api/backups/delete", backupDeleteApiHandler(cfg))
+	api.HandleFunc("/api/backups/download/", downloadBackupHandler(cfg))
+	api.HandleFunc("/api/files/list", server.FilesListHandler)
+	api.HandleFunc("/api/files/read", server.FileReadHandler)
+	api.HandleFunc("/api/files/write", server.FileWriteHandler)
+
+	mux.Handle("/api/", server.AuthMiddleware(api))
+
+	// --- Static File Server ---
+	mux.Handle("/", http.FileServer(http.Dir(cfg.HTTPPath)))
+
+	// Start server with logging middleware
+	listenAddr := fmt.Sprintf("%s:%s", cfg.ListenIP, cfg.ListenPort)
 	log.Printf("=============================================")
-	log.Printf("BDS Web Dashboard Started")
+	log.Printf("BDS Web Dashboard Refactored")
 	log.Printf("Access at: http://%s", listenAddr)
 	log.Printf("=============================================")
 
-	if err := http.ListenAndServe(listenAddr, mux); err != nil {
+	if err := http.ListenAndServe(listenAddr, loggingMiddleware(mux)); err != nil {
 		log.Fatalf("FATAL: Could not start web server: %v", err)
+	}
+}
+
+// --- Middlewares ---
+
+func loggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		log.Printf("INFO: Received request: %s %s", r.Method, r.URL.Path)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// --- Route Handlers & Wrappers ---
+
+func loginHandler(w http.ResponseWriter, r *http.Request) {
+	type credentials struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	var creds credentials
+	if err := json.NewDecoder(r.Body).Decode(&creds); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+
+	user, ok := server.GetUser(creds.Username)
+	if !ok || !server.CheckPassword(user.PasswordHash, creds.Password) {
+		http.Error(w, "Invalid credentials", http.StatusUnauthorized)
+		return
+	}
+
+	expirationTime := time.Now().Add(24 * time.Hour)
+	claims := &jwt.RegisteredClaims{
+		Subject:   user.Username,
+		ExpiresAt: jwt.NewNumericDate(expirationTime),
+	}
+
+	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	tokenString, err := token.SignedString(server.GetJwtKey())
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"token": tokenString})
+}
+
+// apiWrapper simplifies wrapping manager methods that change state.
+func apiWrapper(action func() error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if err := action(); err != nil {
+			log.Printf("ERROR: API action failed: %v", err)
+			// Send a more specific error message to the client
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func statusApiHandler(m *server.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		status, players := m.GetStatus()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"status":  status,
+			"players": players,
+		})
+	}
+}
+
+func propertiesApiHandler(cfg *server.Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			data, err := os.ReadFile(cfg.ServerPropertiesPath)
+			if err != nil {
+				http.Error(w, "Could not read properties", http.StatusInternalServerError)
+				return
+			}
+			w.Write(data)
+		case http.MethodPost:
+			body, _ := io.ReadAll(r.Body)
+			defer r.Body.Close()
+			if err := os.WriteFile(cfg.ServerPropertiesPath, body, 0644); err != nil {
+				http.Error(w, "Could not write properties", http.StatusInternalServerError)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}
+	}
+}
+
+func backupsListApiHandler(cfg *server.Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		backups, err := server.ListBackups(cfg.BackupsPath)
+		if err != nil {
+			log.Printf("ERROR: could not list backups: %v", err)
+			http.Error(w, "Could not list backups", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(backups)
+	}
+}
+
+func backupCreateApiHandler(cfg *server.Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		go func() {
+			log.Println("INFO: Starting backup creation...")
+			if err := server.CreateBackup(cfg.WorldsPath, cfg.BackupsPath); err != nil {
+				log.Printf("ERROR: backup creation failed: %v", err)
+			} else {
+				log.Println("INFO: Backup created successfully.")
+			}
+		}()
+		w.WriteHeader(http.StatusAccepted)
+		w.Write([]byte("Backup creation started in the background."))
+	}
+}
+
+func backupDeleteApiHandler(cfg *server.Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		filename := r.URL.Query().Get("file")
+		if err := server.DeleteBackup(cfg.BackupsPath, filename); err != nil {
+			log.Printf("ERROR: could not delete backup %s: %v", filename, err)
+			http.Error(w, "Could not delete backup", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func downloadBackupHandler(cfg *server.Config) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		filename := strings.TrimPrefix(r.URL.Path, "/api/backups/download/")
+		cleanFilename := filepath.Base(filename)
+		if cleanFilename != filename {
+			http.Error(w, "Invalid filename", http.StatusBadRequest)
+			return
+		}
+		
+		fileLocation := filepath.Join(cfg.BackupsPath, cleanFilename)
+		w.Header().Set("Content-Disposition", "attachment; filename="+cleanFilename)
+		http.ServeFile(w, r, fileLocation)
 	}
 }

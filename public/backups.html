@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Backups - WebBDS</title>
+    <link rel="stylesheet" href="/main.css">
+</head>
+<body>
+    <div class="container">
+        <nav class="main-nav">
+            <a href="/server.html">Dashboard</a>
+            <a href="/backups.html" class="active">Backups</a>
+            <a href="/files.html">File Manager</a>
+            <!-- <a href="/files.html">File Manager</a> -->
+            <a href="#" id="logout-btn">Logout</a>
+        </nav>
+        <main class="content">
+            <div class="card">
+                <h2>Backup Management</h2>
+                <p>Create, download, or delete backups of your worlds folder.</p>
+                <button id="create-backup-btn">Create New Backup</button>
+            </div>
+            <div class="card">
+                <h2>Existing Backups</h2>
+                <table id="backups-table">
+                    <thead>
+                        <tr>
+                            <th>File Name</th>
+                            <th>Size</th>
+                            <th>Date</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <!-- Rows will be inserted by JS -->
+                    </tbody>
+                </table>
+            </div>
+        </main>
+    </div>
+
+    <script>
+        const token = localStorage.getItem('jwt_token');
+        if (!token) window.location.href = '/login.html';
+
+        document.getElementById('logout-btn').addEventListener('click', () => {
+            localStorage.removeItem('jwt_token');
+            window.location.href = '/login.html';
+        });
+
+        const tableBody = document.querySelector('#backups-table tbody');
+
+        async function fetchBackups() {
+            const response = await fetch('/api/backups', {
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            const backups = await response.json();
+            
+            tableBody.innerHTML = ''; // Clear table
+            if (backups.length === 0) {
+                tableBody.innerHTML = '<tr><td colspan="4">No backups found.</td></tr>';
+                return;
+            }
+
+            backups.forEach(backup => {
+                const row = document.createElement('tr');
+                const sizeMB = (backup.size / 1024 / 1024).toFixed(2);
+                const date = new Date(backup.mod_time).toLocaleString();
+
+                row.innerHTML = `
+                    <td>${backup.name}</td>
+                    <td>${sizeMB} MB</td>
+                    <td>${date}</td>
+                    <td class="actions">
+                        <button class="download-btn" data-file="${backup.name}">Download</button>
+                        <button class="delete-btn" data-file="${backup.name}">Delete</button>
+                    </td>
+                `;
+                tableBody.appendChild(row);
+            });
+        }
+
+        document.getElementById('create-backup-btn').addEventListener('click', async (e) => {
+            e.target.disabled = true;
+            e.target.textContent = 'Creating...';
+            await fetch('/api/backups/create', {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${token}` }
+            });
+            alert('Backup creation started in the background. It may take a few moments to appear.');
+            setTimeout(() => {
+                e.target.disabled = false;
+                e.target.textContent = 'Create New Backup';
+                fetchBackups();
+            }, 5000); // Refresh list after 5s
+        });
+
+        tableBody.addEventListener('click', async (e) => {
+            const file = e.target.dataset.file;
+            if (!file) return;
+
+            if (e.target.classList.contains('delete-btn')) {
+                if (!confirm(`Are you sure you want to delete ${file}?`)) return;
+                await fetch(`/api/backups/delete?file=${file}`, {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${token}` }
+                });
+                fetchBackups();
+            } else if (e.target.classList.contains('download-btn')) {
+                window.location.href = `/api/backups/download/${file}`;
+            }
+        });
+
+        fetchBackups();
+    </script>
+</body>
+</html>

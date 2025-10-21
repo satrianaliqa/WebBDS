@@ -1,0 +1,12 @@
+{
+    "listen_ip": "0.0.0.0",
+    "listen_port": "19130",
+    "http_path": "public",
+    "bds_executable": "bedrock_server.exe",
+    "server_properties_path": "server.properties",
+    "worlds_path": "worlds",
+    "users_db_path": "users.json",
+    "jwt_secret": "change-this-secret-key",
+    "backups_path": "backups",
+    "logs_path": "logs"
+}
